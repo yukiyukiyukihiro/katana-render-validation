@@ -10,10 +10,18 @@ def paired_error_sites(stderr: str) -> list[dict[str, str | int]]:
     source_root = Path.cwd() / "html/node_modules/katana-render-validation/scripts/release"
     source_names = (
         "native_nextest_dependency_pair_gate.py", "native_nextest_dependency_collect.py",
+        "native_nextest_pair_inputs.py", "native_nextest_pair_collection.py",
+        "native_nextest_dependency_inputs.py", "native_nextest_dependency_tools.py",
+        "native_nextest_dependency_workspace.py",
+        "native_coverage_shared_manifest.py", "native_coverage_shared_suites.py",
         "native_coverage_cargo_artifact.py", "native_coverage_dependency_llvm.py",
         "native_coverage_dependency_source.py", "native_coverage_nextest_recording.py",
         "native_coverage_shared_dependency.py", "native_coverage_shared_workspace.py",
         "native_coverage_dependency_report.py", "native_coverage_result.py",
+        "native_coverage_result_context.py", "native_coverage_result_domains.py",
+        "native_coverage_result_lines.py", "native_coverage_result_mappings.py",
+        "native_coverage_cargo_inputs.py", "native_coverage_cargo_library.py",
+        "native_coverage_cargo_graph.py",
     )
     errors = re.findall(r"(?m)^paired coverage gate failed: ([^\r\n]*)$", stderr)
     frames = re.findall(r'(?m)^\s+File "[^"\n]*/([a-z0-9_]+\.py)", line ([0-9]{1,5}), in [a-zA-Z0-9_<>]+$', stderr)
