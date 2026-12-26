@@ -8,193 +8,24 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
-import re
-import shutil
-import stat
 import sys
-import tomllib
 
-from native_coverage_dependency_llvm import FileBinding, _bound_file
-from native_coverage_dependency_pair import Collection, PackageInputs, verify_dependency_pair
-from native_coverage_dependency_source import CRATES_IO_SOURCE, HEX40, VERSION, verify_dependency_source
+from native_coverage_dependency_pair import PackageInputs, verify_dependency_pair
+from native_coverage_dependency_source import verify_dependency_source
 from native_coverage_result import JsonObject
-from native_coverage_shared_dependency import verify_shared_dependency, verify_shared_lock
-from native_coverage_shared_workspace import prepare_shared_workspace, verify_shared_workspace
-from native_nextest_coverage_commands import OWNER_PACKAGES, REPORT_DIRECTORY, paired_metadata_arguments
-from native_nextest_dependency_collect import _binding, _canonical_directory, _cargo_command, _run
-
-SVG_PACKAGE = OWNER_PACKAGES["svg"]
-BRIDGE_PACKAGE = OWNER_PACKAGES["bridge"]
-
-
-def _registry_source(metadata: Path, html_repo: Path, version: str, *, package: str = SVG_PACKAGE) -> Path:
-    parsed = json.loads(metadata.read_bytes())
-    if not isinstance(parsed, dict) or parsed.get("workspace_root") != str(html_repo):
-        raise ValueError("Cargo metadata is outside the HTML workspace")
-    packages = parsed.get("packages")
-    if not isinstance(packages, list) or any(not isinstance(entry, dict) for entry in packages):
-        raise ValueError("Cargo metadata has an invalid package list")
-    selected = [entry for entry in packages if entry.get("name") == package]
-    if len(selected) != 1:
-        raise ValueError(f"HTML must select a single {package} package")
-    crate = selected[0]
-    if crate.get("source") != CRATES_IO_SOURCE:
-        raise ValueError(f"HTML {package} package source is not crates.io")
-    if crate.get("version") != version:
-        raise ValueError(f"HTML selected a different {package} package version")
-    manifest_path = crate.get("manifest_path")
-    if not isinstance(manifest_path, str):
-        raise ValueError(f"Cargo metadata is missing the {package} manifest path")
-    manifest = Path(manifest_path)
-    source = _canonical_directory(manifest.parent, "Cargo registry SVG source")
-    if manifest.name != "Cargo.toml" or not stat.S_ISREG(manifest.lstat().st_mode):
-        raise ValueError(f"Cargo selected a noncanonical {package} manifest")
-    return source
-
-
-def _registry_directory(registry_source: Path, cargo_home: Path, package: str = SVG_PACKAGE) -> tuple[Path, Path]:
-    source = _canonical_directory(registry_source, "Cargo registry SVG source")
-    home = _canonical_directory(cargo_home, "Cargo home")
-    try:
-        relative = source.relative_to(home / "registry/src")
-    except ValueError as error:
-        raise ValueError("SVG source is outside Cargo's registry source directory") from error
-    matches = re.fullmatch(rf"{re.escape(package)}-([0-9]+\.[0-9]+\.[0-9]+)", relative.name)
-    if len(relative.parts) != 2 or matches is None:
-        raise ValueError("SVG source is outside the selected Cargo registry index")
-    return home, relative
-
-
-def _cache_archive(registry_source: Path, cargo_home: Path, package: str = SVG_PACKAGE) -> Path:
-    home, relative = _registry_directory(registry_source, cargo_home, package)
-    archive = home / "registry/cache" / relative.parent / f"{relative.name}.crate"
-    if not archive.is_file() or archive.resolve(strict=True) != archive:
-        raise ValueError("SVG archive is missing from the selected Cargo cache or is noncanonical")
-    return archive
-
-
-def _clean_revision(output: Path, stage: str, repo: Path, environment: dict[str, str]) -> str:
-    status = _run(output, f"{stage}-status", ["git", "status", "--porcelain=v1", "--untracked-files=normal"],
-                  repo, environment)
-    if status.stat().st_size:
-        raise ValueError(f"{stage} must use a clean checkout")
-    revision = _run(output, f"{stage}-revision", ["git", "rev-parse", "--verify", "HEAD"], repo, environment)
-    actual = revision.read_text().strip()
-    if HEX40.fullmatch(actual) is None:
-        raise ValueError(f"{stage} requires a full Git revision")
-    return actual
-
-
-def _owner_version(repo: Path, package_name: str) -> str:
-    with (repo / "Cargo.toml").open("rb") as manifest:
-        package = tomllib.load(manifest).get("package")
-    if not isinstance(package, dict) or package.get("name") != package_name:
-        raise ValueError(f"coverage owner does not declare the {package_name} package")
-    version = package.get("version")
-    if not isinstance(version, str) or VERSION.fullmatch(version) is None:
-        raise ValueError(f"{package_name} manifest must declare the exact release version")
-    return version
-
-
-def _host_and_llvm_bin(output: Path, repo: Path, environment: dict[str, str]) -> tuple[str, Path]:
-    facts = _run(output, "host-rustc", ["rustc", "-vV"], repo, environment)
-    hosts = [line[6:] for line in facts.read_text().splitlines() if line.startswith("host: ")]
-    if len(hosts) != 1 or re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+", hosts[0]) is None:
-        raise ValueError("Rust compiler did not declare a single host")
-    libdir = _run(output, "host-target-libdir", ["rustc", "--print", "target-libdir"], repo, environment)
-    path = _canonical_directory(Path(libdir.read_text().strip()), "Rust target library directory")
-    if path.parent.name != hosts[0]:
-        raise ValueError("LLVM tool directory differs from the Rust host")
-    return hosts[0], _canonical_directory(path.parent / "bin", "Rust LLVM tools")
-
-
-def _receipt_binding(row: object, parent: Path, label: str) -> FileBinding:
-    if not isinstance(row, dict) or set(row) != {"path", "digest", "stamp"}:
-        raise ValueError(f"{label} has an invalid collection binding")
-    path, digest, stamp = row["path"], row["digest"], row["stamp"]
-    if not isinstance(path, str) or not isinstance(digest, str) or not isinstance(stamp, list):
-        raise ValueError(f"{label} has invalid collection fields")
-    if not Path(path).is_relative_to(parent):
-        raise ValueError(f"{label} is outside the admitted collection directory")
-    binding = _bound_file(f"{path}={digest}", label)
-    if list(binding.stamp) != stamp:
-        raise ValueError(f"{label} physical identity changed after collection")
-    return binding
-
-
-def _collect(output: Path, repo: Path, owner: str, environment: dict[str, str],
-             *, source: Path | None = None, include_bridge: bool = False) -> Collection:
-    if include_bridge and owner != "shared":
-        raise ValueError("Bridge coverage is only valid for the shared collection")
-    script = repo / "node_modules/katana-render-validation/scripts/release/native_nextest_dependency_collect.py"
-    receipt = output / f"{owner}-collection.json"
-    command = [sys.executable, "-B", str(script), "--repo", str(repo), "--owner", owner,
-               "--receipt-file", str(receipt)]
-    if source is not None:
-        source_option = "--shared-svg-source" if owner == "shared" else "--html-source-root"
-        command.extend((source_option, str(source)))
-    if include_bridge:
-        command.append("--include-bridge")
-    _run(output, f"collect-{owner}", command, repo, environment)
-    row = json.loads(receipt.read_bytes())
-    target = repo / "target/llvm-cov-target"
-    if (not isinstance(row, dict) or row.get("schema") != "krr-native-dependency-collection-v1"
-            or row.get("target_directory") != str(target) or row.get("explicit_target") is not False
-            or not isinstance(row.get("profiles"), list) or not isinstance(row.get("nextest_run_id"), str)):
-        raise ValueError(f"{owner} collection receipt is invalid")
-    reports = repo / REPORT_DIRECTORY / "root-nextest-attempts"
-    events = _receipt_binding(row.get("cargo_events"), reports, "Cargo machine events")
-    attempt = events.path.parent.parent
-    if attempt.parent != reports:
-        raise ValueError(f"{owner} collection must use a single admitted attempt")
-    target_cfg = (_receipt_binding(row.get("rustc_target_cfg"), attempt, "Rust target cfg")
-                  if owner == "shared" else None)
-    if target_cfg is not None and target_cfg.path != attempt / "rustc-target-cfg/stdout.raw":
-        raise ValueError("Rust target cfg does not come from the admitted compiler probe")
-    return Collection(
-        cargo_metadata=_receipt_binding(row.get("cargo_metadata"), attempt, "Cargo metadata"),
-        cargo_events=events,
-        nextest_archive=_receipt_binding(row.get("nextest_archive"), attempt, "Nextest archive"),
-        nextest_run_id=row["nextest_run_id"],
-        target_directory=target,
-        profiles=tuple(_receipt_binding(profile, target, "LLVM profile") for profile in row["profiles"]),
-        explicit_target=False,
-        rustc_facts=_receipt_binding(row.get("rustc_facts"), attempt, "Rust compiler facts"),
-        rustc_target_cfg=target_cfg,
-    )
-
-
-def _prepare_collection_workspace(
-    workspace: Path, svg: Path, html: Path, host: str, output: Path, environment: dict[str, str],
-    *, bridge: Path | None = None,
-) -> tuple[Path, str]:
-    prepared = prepare_shared_workspace(workspace, svg, html, bridge=bridge)
-    svg_source = prepared[0]
-    capacity_reference = Path("scripts/build/capacity-reference.json")
-    policy = (html / capacity_reference).read_bytes()
-    if not policy or policy != (svg / capacity_reference).read_bytes():
-        raise ValueError("coverage owners have different capacity references")
-    (workspace / capacity_reference).parent.mkdir(parents=True)
-    with (workspace / capacity_reference).open("xb") as capacity:
-        capacity.write(policy)
-
-    # 元HTMLの固定lockを解決開始点にし、両所有repoのlockにない取得元・版・checksumを拒否する。
-    lock = workspace / "Cargo.lock"
-    with lock.open("xb") as dest:
-        dest.write((html / "Cargo.lock").read_bytes())
-    resolve = [*_cargo_command(), "metadata", "--offline", "--all-features", "--format-version", "1",
-               "--filter-platform", host]
-    _run(output, "resolve-shared-workspace", resolve, workspace, environment)
-    lock_sha256 = verify_shared_lock(lock, svg / "Cargo.lock", html / "Cargo.lock",
-                                     bridge / "Cargo.lock" if bridge is not None else None)
-    _run(output, "admit-shared-workspace-lock", [*resolve, "--locked"], workspace, environment)
-
-    validation = Path("node_modules/katana-render-validation")
-    installed = _canonical_directory(html / validation, "installed validation package")
-    (workspace / validation).parent.mkdir()
-    shutil.copytree(installed, workspace / validation, symlinks=True)
-    verify_shared_workspace(workspace, svg, html, bridge=bridge)
-    return svg_source, lock_sha256
+from native_coverage_shared_dependency import verify_shared_dependency
+from native_coverage_shared_workspace import verify_shared_workspace
+from native_nextest_coverage_commands import paired_metadata_arguments
+from native_nextest_dependency_inputs import _binding, _canonical_directory
+from native_nextest_dependency_tools import _cargo_command, _run
+from native_nextest_pair_inputs import (
+    SVG_PACKAGE, BRIDGE_PACKAGE, _registry_source as _registry_source, _registry_directory,
+    _cache_archive as _cache_archive, _clean_revision as _clean_revision, _owner_version,
+    _host_and_llvm_bin,
+)
+from native_nextest_pair_collection import (
+    _receipt_binding as _receipt_binding, _collect, _prepare_collection_workspace,
+)
 
 
 def run_pair(*, svg_repo: Path, html_repo: Path, output: Path, svg_archive: Path | None,

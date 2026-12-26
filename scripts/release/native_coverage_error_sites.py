@@ -10,6 +10,10 @@ def paired_error_sites(stderr: str) -> list[dict[str, str | int]]:
     source_root = Path.cwd() / "html/node_modules/katana-render-validation/scripts/release"
     source_names = (
         "native_nextest_dependency_pair_gate.py", "native_nextest_dependency_collect.py",
+        "native_nextest_pair_inputs.py", "native_nextest_pair_collection.py",
+        "native_nextest_dependency_inputs.py", "native_nextest_dependency_tools.py",
+        "native_nextest_dependency_workspace.py",
+        "native_coverage_shared_manifest.py", "native_coverage_shared_suites.py",
         "native_coverage_cargo_artifact.py", "native_coverage_dependency_llvm.py",
         "native_coverage_dependency_source.py", "native_coverage_nextest_recording.py",
         "native_coverage_shared_dependency.py", "native_coverage_shared_workspace.py",

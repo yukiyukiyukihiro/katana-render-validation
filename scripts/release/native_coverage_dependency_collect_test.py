@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -35,7 +36,7 @@ class DependencyCollectorTest(unittest.TestCase):
             with self.assertRaisesRegex(DependencyCollectionError, "configured Cargo compiler"):
                 _shared_compiler_configs(workspace, environment)
 
-    @patch("native_nextest_dependency_collect.shutil.which", return_value="/tool/bin/cargo")
+    @patch.object(shutil, "which", return_value="/tool/bin/cargo")
     def test_shared_collector_cannot_add_cargo_configuration_arguments(self, _which: object) -> None:
         _reject_shared_target_overrides({}, ["cargo"])
         _reject_shared_target_overrides({}, ["/tool/bin/cargo"])
